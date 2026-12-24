@@ -1,0 +1,363 @@
+diff --git a/libcef/browser/alloy/alloy_browser_host_impl.cc b/libcef/browser/alloy/alloy_browser_host_impl.cc
+index 83bbddd..972809d 100644
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -24,6 +24,7 @@
+ #include "cef/libcef/browser/hang_monitor.h"
+ #include "cef/libcef/browser/media_access_query.h"
+ #include "cef/libcef/browser/osr/osr_util.h"
++#include "cef/libcef/browser/permission_prompt.h"
+ #include "cef/libcef/browser/request_context_impl.h"
+ #include "cef/libcef/browser/thread_util.h"
+ #include "cef/libcef/common/cef_switches.h"
+@@ -48,11 +49,14 @@
+ #include "content/public/browser/render_process_host.h"
+ #include "content/public/browser/render_view_host.h"
+ #include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/url_constants.h"
+ #include "extensions/common/constants.h"
+ #include "net/base/net_errors.h"
++#include "third_party/blink/public/mojom/input/pointer_lock_result.mojom.h"
+ #include "ui/events/base_event_utils.h"
++#include "ui/events/keycodes/keyboard_codes.h"
+ 
+ using content::KeyboardEventProcessingResult;
+ 
+@@ -60,6 +64,9 @@ namespace {
+ 
+ static constexpr base::TimeDelta kRecentlyAudibleTimeout = base::Seconds(2);
+ 
++static constexpr base::TimeDelta kPointerLockEscapeCooldown =
++    base::Milliseconds(1250);
++
+ // List of WebUI hosts that have been tested to work in Alloy-style browsers.
+ // Do not add new hosts to this list without also manually testing all related
+ // functionality in CEF.
+@@ -488,6 +495,8 @@ void AlloyBrowserHostImpl::DestroyBrowser() {
+ 
+   destruction_state_ = DESTRUCTION_STATE_COMPLETED;
+ 
++  ReleasePointerLock();
++
+   // Destroy any platform constructs first.
+   if (javascript_dialog_manager_.get()) {
+     javascript_dialog_manager_->Destroy();
+@@ -584,6 +593,45 @@ void AlloyBrowserHostImpl::ExitFullscreenModeForTab(
+   WasResized();
+ }
+ 
++void AlloyBrowserHostImpl::RequestPointerLock(
++    content::WebContents* web_contents,
++    bool user_gesture,
++    bool last_unlocked_by_target) {
++  CEF_REQUIRE_UIT();
++  DismissPointerLockPrompt();
++
++  if (last_unlocked_by_target) {
++    AnswerPointerLockRequest(true);
++    return;
++  }
++
++  if (!user_gesture) {
++    web_contents->GotResponseToPointerLockRequest(
++        blink::mojom::PointerLockResult::kRequiresUserGesture);
++    return;
++  }
++
++  if (base::TimeTicks::Now() <
++      pointer_lock_escape_time_ + kPointerLockEscapeCooldown) {
++    web_contents->GotResponseToPointerLockRequest(
++        blink::mojom::PointerLockResult::kUserEscapeCooldown);
++    return;
++  }
++
++  pointer_lock_prompt_ = permission_prompt::RequestPointerLock(
++      this,
++      web_contents->GetPrimaryMainFrame()
++          ->GetLastCommittedOrigin()
++          .GetURL()
++          .spec(),
++      base::BindOnce(&AlloyBrowserHostImpl::AnswerPointerLockRequest,
++                     pointer_lock_weak_factory_.GetWeakPtr()));
++}
++
++void AlloyBrowserHostImpl::LostPointerLock() {
++  DismissPointerLockPrompt();
++}
++
+ bool AlloyBrowserHostImpl::IsFullscreenForTabOrPending(
+     const content::WebContents* web_contents) {
+   return is_fullscreen_;
+@@ -947,6 +995,13 @@ void AlloyBrowserHostImpl::CanDownload(
+ KeyboardEventProcessingResult AlloyBrowserHostImpl::PreHandleKeyboardEvent(
+     content::WebContents* source,
+     const input::NativeWebKeyboardEvent& event) {
++  if (event.windows_key_code == ui::VKEY_ESCAPE &&
++      event.GetType() == input::NativeWebKeyboardEvent::Type::kRawKeyDown &&
++      IsPointerLocked()) {
++    pointer_lock_escape_time_ = base::TimeTicks::Now();
++    ReleasePointerLock();
++    return KeyboardEventProcessingResult::HANDLED;
++  }
+   return contents_delegate_.PreHandleKeyboardEvent(source, event);
+ }
+ 
+@@ -1153,6 +1208,27 @@ void AlloyBrowserHostImpl::DraggableRegionsChanged(
+ // content::WebContentsObserver methods.
+ // -----------------------------------------------------------------------------
+ 
++void AlloyBrowserHostImpl::DidFinishNavigation(
++    content::NavigationHandle* navigation_handle) {
++  if (navigation_handle->IsInPrimaryMainFrame() &&
++      navigation_handle->HasCommitted() &&
++      !navigation_handle->IsSameDocument()) {
++    ReleasePointerLock();
++  }
++}
++
++void AlloyBrowserHostImpl::PrimaryMainFrameRenderProcessGone(
++    base::TerminationStatus status) {
++  ReleasePointerLock();
++}
++
++void AlloyBrowserHostImpl::OnVisibilityChanged(
++    content::Visibility visibility) {
++  if (visibility == content::Visibility::HIDDEN) {
++    ReleasePointerLock();
++  }
++}
++
+ void AlloyBrowserHostImpl::OnAudioStateChanged(bool audible) {
+   if (audible) {
+     if (recently_audible_timer_) {
+@@ -1206,6 +1282,8 @@ void AlloyBrowserHostImpl::AccessibilityLocationChangesReceived(
+ }
+ 
+ void AlloyBrowserHostImpl::WebContentsDestroyed() {
++  DismissPointerLockPrompt();
++
+   // In case we're notified before the CefBrowserContentsDelegate,
+   // reset it first for consistent state in DestroyWebContents.
+   if (GetWebContents()) {
+@@ -1251,6 +1329,52 @@ void AlloyBrowserHostImpl::StartAudioCapturer() {
+ // AlloyBrowserHostImpl private methods.
+ // -----------------------------------------------------------------------------
+ 
++bool AlloyBrowserHostImpl::IsPointerLocked() const {
++  content::WebContents* contents = web_contents();
++  if (!contents) {
++    return false;
++  }
++  content::RenderWidgetHostView* view = contents->GetRenderWidgetHostView();
++  return view && view->IsPointerLocked();
++}
++
++void AlloyBrowserHostImpl::AnswerPointerLockRequest(bool allowed) {
++  content::WebContents* contents = web_contents();
++  if (!contents) {
++    return;
++  }
++
++  auto result = blink::mojom::PointerLockResult::kPermissionDenied;
++  if (allowed) {
++    contents->Focus();
++    content::RenderWidgetHostView* view = contents->GetRenderWidgetHostView();
++    result = view && view->CanBePointerLocked()
++                 ? blink::mojom::PointerLockResult::kSuccess
++                 : blink::mojom::PointerLockResult::kWrongDocument;
++  }
++  contents->GotResponseToPointerLockRequest(result);
++}
++
++void AlloyBrowserHostImpl::DismissPointerLockPrompt() {
++  pointer_lock_weak_factory_.InvalidateWeakPtrs();
++  pointer_lock_prompt_.RunAndReset();
++}
++
++void AlloyBrowserHostImpl::ReleasePointerLock() {
++  DismissPointerLockPrompt();
++
++  content::WebContents* contents = web_contents();
++  if (!contents) {
++    return;
++  }
++  if (content::RenderWidgetHostView* view =
++          contents->GetRenderWidgetHostView()) {
++    view->UnlockPointer();
++  }
++  contents->GotResponseToPointerLockRequest(
++      blink::mojom::PointerLockResult::kUserRejected);
++}
++
+ AlloyBrowserHostImpl::AlloyBrowserHostImpl(
+     const CefBrowserSettings& settings,
+     CefRefPtr<CefClient> client,
+diff --git a/libcef/browser/alloy/alloy_browser_host_impl.h b/libcef/browser/alloy/alloy_browser_host_impl.h
+index 90b711d..8b1f967 100644
+--- a/libcef/browser/alloy/alloy_browser_host_impl.h
++++ b/libcef/browser/alloy/alloy_browser_host_impl.h
+@@ -11,7 +11,10 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/functional/callback_helpers.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/synchronization/lock.h"
++#include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "cef/include/cef_browser.h"
+ #include "cef/include/cef_client.h"
+@@ -241,6 +244,10 @@ class AlloyBrowserHostImpl : public CefBrowserHostBase,
+       content::RenderFrameHost* requesting_frame,
+       const blink::mojom::FullscreenOptions& options) override;
+   void ExitFullscreenModeForTab(content::WebContents* web_contents) override;
++  void RequestPointerLock(content::WebContents* web_contents,
++                          bool user_gesture,
++                          bool last_unlocked_by_target) override;
++  void LostPointerLock() override;
+   bool IsFullscreenForTabOrPending(
+       const content::WebContents* web_contents) override;
+   blink::mojom::DisplayMode GetDisplayMode(
+@@ -275,6 +282,11 @@ class AlloyBrowserHostImpl : public CefBrowserHostBase,
+   void AccessibilityLocationChangesReceived(
+       const ui::AXTreeID& tree_id,
+       ui::AXLocationAndScrollUpdates& details) override;
++  void DidFinishNavigation(
++      content::NavigationHandle* navigation_handle) override;
++  void PrimaryMainFrameRenderProcessGone(
++      base::TerminationStatus status) override;
++  void OnVisibilityChanged(content::Visibility visibility) override;
+   void WebContentsDestroyed() override;
+ 
+  private:
+@@ -305,6 +317,11 @@ class AlloyBrowserHostImpl : public CefBrowserHostBase,
+   void StartAudioCapturer();
+   void OnRecentlyAudibleTimerFired();
+ 
++  bool IsPointerLocked() const;
++  void AnswerPointerLockRequest(bool allowed);
++  void DismissPointerLockPrompt();
++  void ReleasePointerLock();
++
+   CefWindowHandle opener_window_handle_ = kNullWindowHandle;
+   const bool is_windowless_;
+   CefWindowHandle host_window_handle_ = kNullWindowHandle;
+@@ -327,6 +344,10 @@ class AlloyBrowserHostImpl : public CefBrowserHostBase,
+   // starts running when a tab stops being audible, and is canceled if it starts
+   // being audible again before it fires.
+   std::unique_ptr<base::OneShotTimer> recently_audible_timer_;
++
++  base::ScopedClosureRunner pointer_lock_prompt_;
++  base::TimeTicks pointer_lock_escape_time_;
++  base::WeakPtrFactory<AlloyBrowserHostImpl> pointer_lock_weak_factory_{this};
+ };
+ 
+ #endif  // CEF_LIBCEF_BROWSER_ALLOY_ALLOY_BROWSER_HOST_IMPL_H_
+diff --git a/libcef/browser/permission_prompt.cc b/libcef/browser/permission_prompt.cc
+index d829857..e99ab90 100644
+--- a/libcef/browser/permission_prompt.cc
++++ b/libcef/browser/permission_prompt.cc
+@@ -4,9 +4,12 @@
+ 
+ #include "cef/libcef/browser/permission_prompt.h"
+ 
++#include <tuple>
++
+ #include "base/logging.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/notreached.h"
++#include "base/task/bind_post_task.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "chrome/browser/ui/permission_bubble/permission_prompt.h"
+ #include "components/permissions/permission_request.h"
+@@ -330,10 +333,60 @@ std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPromptImpl(
+   return nullptr;
+ }
+ 
++void DismissPointerLockPrompt(
++    CefRefPtr<CefPermissionPromptCallbackImpl> callback) {
++  auto pending = callback->Disconnect();
++  if (!pending.is_null()) {
++    std::move(pending).Run(CEF_PERMISSION_RESULT_IGNORE, false);
++  }
++}
++
+ }  // namespace
+ 
+ void RegisterCreateCallback() {
+   SetCreatePermissionPromptFunction(&CreatePermissionPromptImpl);
+ }
+ 
++base::ScopedClosureRunner RequestPointerLock(
++    CefRefPtr<CefBrowserHostBase> browser,
++    const std::string& origin,
++    base::OnceCallback<void(bool)> callback) {
++  CEF_REQUIRE_UIT();
++
++  CefRefPtr<CefPermissionHandler> handler;
++  if (auto client = browser->GetClient()) {
++    handler = client->GetPermissionHandler();
++  }
++  if (!handler) {
++    std::move(callback).Run(true);
++    return base::ScopedClosureRunner();
++  }
++
++  auto [answered, unhandled] = base::SplitOnceCallback(std::move(callback));
++  DelegateCallback delegate_callback = base::BindOnce(
++      [](base::OnceCallback<void(bool)> done,
++         cef_permission_request_result_t result) {
++        std::move(done).Run(result == CEF_PERMISSION_RESULT_ACCEPT);
++      },
++      base::BindPostTaskToCurrentDefault(std::move(answered)));
++
++  const auto prompt_id = ++g_next_prompt_id;
++  CefRefPtr<CefPermissionPromptCallbackImpl> callback_impl(
++      new CefPermissionPromptCallbackImpl(base::BindOnce(
++          &ExecuteResult, browser, prompt_id, std::move(delegate_callback))));
++
++  const bool handled = handler->OnShowPermissionPrompt(
++      browser, prompt_id, origin, CEF_PERMISSION_TYPE_POINTER_LOCK,
++      callback_impl.get());
++  if (!handled && !callback_impl->IsDisconnected()) {
++    std::ignore = callback_impl->Disconnect();
++    std::move(unhandled).Run(true);
++    return base::ScopedClosureRunner();
++  }
++
++  callback_impl->MarkSafeToRunSync();
++  return base::ScopedClosureRunner(
++      base::BindOnce(&DismissPointerLockPrompt, callback_impl));
++}
++
+ }  // namespace permission_prompt
+diff --git a/libcef/browser/permission_prompt.h b/libcef/browser/permission_prompt.h
+index 224eb04..453c3af 100644
+--- a/libcef/browser/permission_prompt.h
++++ b/libcef/browser/permission_prompt.h
+@@ -6,10 +6,23 @@
+ #define CEF_LIBCEF_BROWSER_PERMISSION_PROMPT_H_
+ #pragma once
+ 
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "cef/include/cef_base.h"
++
++class CefBrowserHostBase;
++
+ namespace permission_prompt {
+ 
+ void RegisterCreateCallback();
+ 
++[[nodiscard]] base::ScopedClosureRunner RequestPointerLock(
++    CefRefPtr<CefBrowserHostBase> browser,
++    const std::string& origin,
++    base::OnceCallback<void(bool)> callback);
++
+ }  // namespace permission_prompt
+ 
+ #endif  // CEF_LIBCEF_BROWSER_PERMISSION_PROMPT_H_
