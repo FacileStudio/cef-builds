@@ -89,16 +89,6 @@ fetch() {
   disk
 }
 
-precheck() {
-  export DEPOT_TOOLS_UPDATE=0
-  "$ninja" -C "$out" -k 0 \
-    '../../cef/libcef/browser/alloy/alloy_browser_host_impl.cc^' \
-    '../../cef/libcef/browser/permission_prompt.cc^' \
-    '../../media/ffmpeg/ffmpeg_common.cc^' \
-    '../../media/filters/mac/audio_toolbox_audio_decoder.cc^' \
-    '../../media/mojo/services/gpu_mojo_media_client_mac.cc^'
-}
-
 build() {
   export DEPOT_TOOLS_UPDATE=0
   local budget status=running rc=0 pid watchdog
@@ -177,6 +167,6 @@ restore() {
 }
 
 case "${1:-}" in
-  prepare | fetch | precheck | build | distrib | pack | restore) "$1" ;;
-  *) fail "usage: build.sh prepare|fetch|precheck|build|distrib|pack|restore" ;;
+  prepare | fetch | build | distrib | pack | restore) "$1" ;;
+  *) fail "usage: build.sh prepare|fetch|build|distrib|pack|restore" ;;
 esac

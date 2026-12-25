@@ -45,10 +45,6 @@ jobs:
         if: inputs.part == 1
         run: bash scripts/build.sh fetch
 
-      - name: Compile the patched files first
-        if: inputs.part == 1
-        run: bash scripts/build.sh precheck
-
       - name: Download the workspace of the previous slice
         if: inputs.part > 1
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
