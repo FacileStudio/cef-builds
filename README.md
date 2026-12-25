@@ -75,8 +75,6 @@ cargo build
 
 Run the `Build CEF` workflow by hand (`gh workflow run build.yml`). It runs on free GitHub-hosted `xcode-27` runners and takes several hours. A job stops after six hours, so the workflow compiles in slices and hands the workspace from one to the next. The last job publishes a release with checksums and a build provenance attestation.
 
-The first slice compiles the patched files before everything else, so a broken patch fails early.
-
 To move to another CEF version, edit `versions.env` and check that both patches still apply.
 
 The patches are under the licences of the files they change: CEF's and Chromium's BSD licences.
